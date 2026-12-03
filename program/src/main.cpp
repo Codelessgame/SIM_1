@@ -1,11 +1,13 @@
 #include <Arduino.h>
+#include <algorithm>
 
 
 #define PinResetButton 0 
 
 // MOTOR CONTROLLERS
-#define EnA 20
-#define EnB 21
+#define EnA 9
+#define EnB 10
+
 #define In1 22
 #define In2 23
 #define In3 24
@@ -26,24 +28,29 @@ Motor Motor2 = {EnB, In3, In4};
 
 #define turnspeed 50
 #define forwardspeed 100
+#define EndBlockTimeTreshold 300 // in ms 
 
 // IFRARED SENSORS 
-#define IR1_PIN 30
-#define IR1_PIN 31
-#define IR3_PIN 32
+#define IR1_PIN A2
+#define IR1_PIN A3
+#define IR3_PIN A4
 
 // infrared sensors ArrayLookup likely to change so I will use it as variables
 #define left 1
 #define middle 0 
 #define right 2
 
-int IRCurrentSensorsValues[3] = {0,0,0};
-int IRPastSensorsValues[3] = {0,0,0};
-int IRSensorDifferenceValues[3] = {0,0,0};
-int IRSensorsPins[3] = {IR1_PIN, IR1_PIN, IR3_PIN};
+int IRSensorNumber = 9 ;
+int IRSensorError[IRSensorNumber] = {-4,-3,-2,-1,0,1,2,3,4};
+
+int IRCurrentSensorsValues[IRSensorNumber] = {0,0,0};
+int IRDifferenceSensorValues[IRSensorNumber]{0};
+int IRPastSensorValues[IRSensorNumber]{0};
+int IRSensorsPins[IRSensorNumber] = {IR1_PIN, IR1_PIN, IR3_PIN};
+
 
 // used in checking which state is correct
-int timer =0;
+int CheckStart = 0;
 
 enum States {
   StartBlock,
@@ -55,8 +62,6 @@ enum States {
 };
 States CarState=Manual; 
 
-void _PauseBlock();
-void _FollowLine();
 
 // MANUAL CONTROL & BLUETOOTH (Arduino Mega 2560 Serial1: RX1=19, TX1=18)
 #define BT_SERIAL Serial1
@@ -81,17 +86,38 @@ void setup() {
   pinMode(In4, OUTPUT);
   StopMotors();
 
+  for (int i = 0; i < NUM_SENSORS; i++) {
+    pinMode(IRSensorsPins[i], INPUT);
+  }
+  StopMotors();
+  lastPidMicros = micros();
+
+
   PrintManualHelp(Serial);
   PrintManualHelp(BT_SERIAL);
+
+
+
 }
 
 void loop() {
+
+  ReadIRSensor();
+  _ProcessCommand();
+
+  unsigned long nowMicros = micros();
+  float dt = (nowMicros - lastPidMicros) / 1000000.0f;
+  if (dt <= 0.0f) {
+    dt = 0.001f;
+  }
+  lastPidMicros = nowMicros;
+
   switch (CarState)
   {
   case StartBlock:
     break;
   case FollowLine:
-    _FollowLine();
+    _FollowLinePID();
     break;
   case PauseBlock:
    _PauseBlock();
@@ -106,7 +132,10 @@ void loop() {
   
 }
 
-void SetMotorRaw(Motor motor, int direction, int motorspeed=100){
+void SetMotorRaw(Motor motor, int motorspeed=100){
+  motorspeed = clamp(motorspeed, -255, 255);
+  int direction = (motorspeed >= 0) ? FORWARD : BACKWARD;
+
   if (direction == FORWARD) {
       digitalWrite(motor.Input1 ,HIGH);
       digitalWrite(motor.Input2,LOW);
@@ -118,95 +147,79 @@ void SetMotorRaw(Motor motor, int direction, int motorspeed=100){
     }; 
 };
 
-void StopMotor(Motor motor){
-  digitalWrite(motor.Input1, LOW);
-  digitalWrite(motor.Input2, LOW);
+void SetMotors(int leftMotorSpeed, int rightMotorSpeed) {
+  SetMotorRaw(Motor1,leftMotorSpeed );
+  SetMotorRaw(Motor2, rightMotorSpeed);
 }
 
-void StopMotors(){
-  StopMotor(Motor1);
-  StopMotor(Motor2);
-}
+  void StopMotors(){
+    digitalWrite(Motor1.Input1, LOW);
+    digitalWrite(Motor1.Input2, LOW);
 
-void MoveForward(){
-  SetMotorRaw(Motor1, FORWARD, forwardspeed);
-  SetMotorRaw(Motor2, FORWARD, forwardspeed);
-}
+    digitalWrite(Motor2.Input1, LOW);
+    digitalWrite(Motor2.Input2, LOW);
+  }
 
-void MoveBackward(){
-  SetMotorRaw(Motor1, BACKWARD, manualSpeed);
-  SetMotorRaw(Motor2, BACKWARD, manualSpeed);
-}
-
-void TurnLeft(){
-  SetMotorRaw(Motor1, FORWARD, turnspeed);
-  SetMotorRaw(Motor2, BACKWARD, turnspeed);
-}
-
-void TurnRight(){
-  SetMotorRaw(Motor1, FORWARD, turnspeed);
-  SetMotorRaw(Motor2, BACKWARD, turnspeed);
-}
+  // void MoveBackward(){
+  //   SetMotorRaw(Motor1,  manualSpeed);
+  //   SetMotorRaw(Motor2, manualSpeed);
+  // }
 
 
 void ReadIRSensor(){
   for(int i=0; i<3;i++){
-    IRPastSensorsValues[i]= IRCurrentSensorsValues[i];
+    IRPastSensorValues[i]=IRCurrentSensorsValues[i]
     IRCurrentSensorsValues[i] = digitalRead(IRSensorsPins[i]);
-    IRSensorDifferenceValues[i] = IRCurrentSensorsValues[i] - IRPastSensorsValues[i];
+    IRDifferenceSensorValues[i] = IRPastSensorValues[i]- IRCurrentSensorsValues[i]
   }
 
-}
-void _FollowLine(){
-  ReadIRSensor();
+} 
 
-  if(IRCurrentSensorsValues[left]!=0 && IRCurrentSensorsValues[middle] !=0 && IRCurrentSensorsValues[right] !=0){
-    StopMotors();
-    CarState=CheckBlock;
-    timer = 0;
+const float kp = 30.0f;
+const float ki = 0.0f;
+const float kd = 12.0f;
+
+float integral = 0.0f;
+float prevError = 0.0f;
+int baseSpeed = 150;
+
+void _FollowLinePID(float dt){
+  float error = 0;
+  for (int i=0; i<IRSensorNumber; i++){
+    error += IRSensorError[i]*IRCurrentSensorsValues[i];  
+  }
+
+  if (error < 0.5){
+    check_timer = 0;
+    CarState = CheckBlock;
     return;
   }
-  // here Check if it needs to turn or change state or 
-  if (IRCurrentSensorsValues[left]==0 && IRCurrentSensorsValues[right]==0){
-    MoveForward();
-  }
-  else if (IRCurrentSensorsValues[left]!=0 && IRCurrentSensorsValues[right]==0){
-    // turn right
-    TurnRight();
-  }
-  else if (IRCurrentSensorsValues[left]==0 && IRCurrentSensorsValues[right]!=0){
-    // turn left
-    TurnLeft();
-  }
-
-
-}
-
-void _CheckBlock(){
-  MoveForward();
-  delay(100);
-  StopMotors();
-  ReadIRSensor();
-  if(IRCurrentSensorsValues[left]!=0 && IRCurrentSensorsValues[middle] !=0 && IRCurrentSensorsValues[right] !=0){
-    CarState=PauseBlock;
-    return;
-  }
-  MoveForward();
-  delay(100);
-  StopMotors();
-  ReadIRSensor();
-  if(IRCurrentSensorsValues[left]!=0 && IRCurrentSensorsValues[middle] !=0 && IRCurrentSensorsValues[right] !=0){
-    CarState=EndBlock;
-    return;
-  } 
-
-
-
-}
-
-void _PauseBlock(){
   
+  integral += error * dt;
+  float derivative = (error - prevError) / dt;
+
+  float correction = (kp * error) + (ki * integral) + (kd * derivative);
+  // turn left
+  if (correction > 0){
+    int rightMotor = baseSpeed + correction;
+    int leftMotor = baseSpeed -correction;
+  } // turn left
+  else if (correction<0){
+    int rightMotor = baseSpeed -correction;
+    int leftMotor = baseSpeed +correction;
+  }
+  else{
+    int rightMotor = baseSpeed;
+    int leftMotor = baseSpeed;
+  }
+  
+  setMotors(leftMotor, rightMotor);
+  prevError = error;
 }
+
+void _CheckBlock(){}
+
+void _PauseBlock(){}
 
 
 // BELOW ARE ONLY MANUAL COMMAND FUNCTIONS
@@ -220,14 +233,13 @@ void ProcessManualCommand(char cmd, Stream& port){
   if (cmd == '\r' || cmd == '\n') {
     return;
   }
-
   switch (cmd) {
     case 'w':
     case 'W':
     case 'f':
     case 'F':
-      SetMotorRaw(Motor1, FORWARD, manualSpeed);
-      SetMotorRaw(Motor2, FORWARD, manualSpeed);
+      SetMotorRaw(Motor1, manualSpeed);
+      SetMotorRaw(Motor2, manualSpeed);
       port.print(F("Forward @ "));
       port.println(manualSpeed);
       break;
@@ -245,8 +257,8 @@ void ProcessManualCommand(char cmd, Stream& port){
     case 'A':
     case 'l':
     case 'L':
-      SetMotorRaw(Motor1, FORWARD, manualSpeed);
-      SetMotorRaw(Motor2, BACKWARD, manualSpeed);
+      SetMotorRaw(Motor1,  manualSpeed);
+      SetMotorRaw(Motor2,  -manualSpeed);
       port.print(F("Turn Left @ "));
       port.println(manualSpeed);
       break;
@@ -255,8 +267,8 @@ void ProcessManualCommand(char cmd, Stream& port){
     case 'D':
     case 'r':
     case 'R':
-      SetMotorRaw(Motor1, BACKWARD, manualSpeed);
-      SetMotorRaw(Motor2, FORWARD, manualSpeed);
+      SetMotorRaw(Motor1,  -manualSpeed);
+      SetMotorRaw(Motor2, manualSpeed);
       port.print(F("Turn Right @ "));
       port.println(manualSpeed);
       break;
@@ -302,7 +314,7 @@ void ProcessManualCommand(char cmd, Stream& port){
   }
 }
 
-void _ManualControl(){
+void _ProcessCommand(){
   while (Serial.available() > 0) {
     char cmd = static_cast<char>(Serial.read());
     ProcessManualCommand(cmd, Serial);
