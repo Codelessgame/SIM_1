@@ -1,8 +1,5 @@
 #include <Arduino.h>
-#include <algorithm>
 
-
-#define PinResetButton 0 
 
 // MOTOR CONTROLLERS
 #define EnA 9
@@ -19,38 +16,36 @@ struct Motor{
   int Input2;
 };
 
+Motor Motor1 = {EnA, In1, In2};
+Motor Motor2 = {EnB, In3, In4};
 
 #define FORWARD 1
 #define BACKWARD -1
 
-Motor Motor1 = {EnA, In1, In2};
-Motor Motor2 = {EnB, In3, In4};
 
-#define turnspeed 50
-#define forwardspeed 100
-#define EndBlockTimeTreshold 300 // in ms 
+#define forwardspeed 100 // only used in manual mode only accepts values -255 to 255
+#define EndBlockTimerTreshold 300 // in ms 
 
-// IFRARED SENSORS 
+// likely to change
+int PauseThreshold = 0.5;
+
+
+// IFRARED SENSORS  likely to change 
 #define IR1_PIN A2
-#define IR1_PIN A3
+#define IR2S_PIN A3
 #define IR3_PIN A4
 
-// infrared sensors ArrayLookup likely to change so I will use it as variables
-#define left 1
-#define middle 0 
-#define right 2
+const int IRSensorNumber = 9;
+int IRSensorError[IRSensorNumber] = {-5,-4,-3,-2,0,2,3,4,5}; // the middle should be 0 but might have uses if it was 1
 
-int IRSensorNumber = 9 ;
-int IRSensorError[IRSensorNumber] = {-4,-3,-2,-1,0,1,2,3,4};
-
-int IRCurrentSensorsValues[IRSensorNumber] = {0,0,0};
+int IRCurrentSensorsValues[IRSensorNumber]{0};
 int IRDifferenceSensorValues[IRSensorNumber]{0};
 int IRPastSensorValues[IRSensorNumber]{0};
 int IRSensorsPins[IRSensorNumber] = {IR1_PIN, IR1_PIN, IR3_PIN};
 
 
 // used in checking which state is correct
-int CheckStart = 0;
+int CheckBlockTimer = 0;
 
 enum States {
   StartBlock,
@@ -67,12 +62,16 @@ States CarState=Manual;
 #define BT_SERIAL Serial1
 #define BT_BAUD 9600
 int manualSpeed = forwardspeed;
+int lastPidMicros = 0;
 
 void _ManualControl();
-void MoveBackward();
 void StopMotors();
 void ProcessManualCommand(char cmd, Stream& port);
 void PrintManualHelp(Stream& port);
+void ReadIRSensor();
+void _FollowLinePID();
+void _PauseBlock();
+void _ProcessCommand();
 
 void setup() {
   Serial.begin(115200);
@@ -86,24 +85,18 @@ void setup() {
   pinMode(In4, OUTPUT);
   StopMotors();
 
-  for (int i = 0; i < NUM_SENSORS; i++) {
+  for (int i = 0; i < IRSensorNumber; i++) {
     pinMode(IRSensorsPins[i], INPUT);
   }
   StopMotors();
   lastPidMicros = micros();
 
-
   PrintManualHelp(Serial);
   PrintManualHelp(BT_SERIAL);
-
-
-
 }
 
 void loop() {
-
   ReadIRSensor();
-  _ProcessCommand();
 
   unsigned long nowMicros = micros();
   float dt = (nowMicros - lastPidMicros) / 1000000.0f;
@@ -124,26 +117,33 @@ void loop() {
     break;
   case EndBlock:
     break;
+  case CheckBlock:
+    break;
   case Manual:
-    _ManualControl();
+    _ProcessCommand();
     break;
   }
 
-  
+}
+int ClampInt(int val, int lo, int hi) {
+  if (val < lo) return lo;
+  if (val > hi) return hi;
+  return val;
 }
 
 void SetMotorRaw(Motor motor, int motorspeed=100){
-  motorspeed = clamp(motorspeed, -255, 255);
+  motorspeed = ClampInt(motorspeed, -255, 255);
   int direction = (motorspeed >= 0) ? FORWARD : BACKWARD;
+  int pwm = abs(motorspeed);
 
   if (direction == FORWARD) {
       digitalWrite(motor.Input1 ,HIGH);
       digitalWrite(motor.Input2,LOW);
-      analogWrite(motor.EnginePin, motorspeed);
+      analogWrite(motor.EnginePin, pwm);
     } else {
       digitalWrite(motor.Input1, LOW);
       digitalWrite(motor.Input2, HIGH);
-      analogWrite(motor.EnginePin, motorspeed);
+      analogWrite(motor.EnginePin, pwm);
     }; 
 };
 
@@ -160,17 +160,12 @@ void SetMotors(int leftMotorSpeed, int rightMotorSpeed) {
     digitalWrite(Motor2.Input2, LOW);
   }
 
-  // void MoveBackward(){
-  //   SetMotorRaw(Motor1,  manualSpeed);
-  //   SetMotorRaw(Motor2, manualSpeed);
-  // }
-
 
 void ReadIRSensor(){
-  for(int i=0; i<3;i++){
-    IRPastSensorValues[i]=IRCurrentSensorsValues[i]
+  for(int i=0; i<IRSensorNumber;i++){
+    IRPastSensorValues[i]=IRCurrentSensorsValues[i];
     IRCurrentSensorsValues[i] = digitalRead(IRSensorsPins[i]);
-    IRDifferenceSensorValues[i] = IRPastSensorValues[i]- IRCurrentSensorsValues[i]
+    IRDifferenceSensorValues[i] = IRPastSensorValues[i]- IRCurrentSensorsValues[i];
   }
 
 } 
@@ -190,36 +185,59 @@ void _FollowLinePID(float dt){
   }
 
   if (error < 0.5){
-    check_timer = 0;
+    CheckBlockTimer = 0;
     CarState = CheckBlock;
     return;
   }
   
   integral += error * dt;
   float derivative = (error - prevError) / dt;
+  int rightMotor = 0;
+  int leftMotor = 0;
 
   float correction = (kp * error) + (ki * integral) + (kd * derivative);
   // turn left
   if (correction > 0){
-    int rightMotor = baseSpeed + correction;
-    int leftMotor = baseSpeed -correction;
+    rightMotor = baseSpeed + correction;
+    leftMotor = baseSpeed -correction;
   } // turn left
   else if (correction<0){
-    int rightMotor = baseSpeed -correction;
-    int leftMotor = baseSpeed +correction;
+   rightMotor = baseSpeed -correction;
+   leftMotor = baseSpeed +correction;
   }
   else{
-    int rightMotor = baseSpeed;
-    int leftMotor = baseSpeed;
+    rightMotor = baseSpeed;
+    leftMotor = baseSpeed;
   }
   
-  setMotors(leftMotor, rightMotor);
+  SetMotors(leftMotor, rightMotor);
   prevError = error;
 }
 
-void _CheckBlock(){}
+void _CheckBlock(float dt){
+  int difference = 0;
+  for(int i=0; i<IRSensorNumber;i++){
+    difference += IRDifferenceSensorValues[i];
+  }
 
-void _PauseBlock(){}
+  Serial.print("difference");
+  Serial.println(difference);
+  
+  if (difference > PauseThreshold){
+    CarState=PauseBlock;
+    return;
+  }
+  else if(CheckBlockTimer> EndBlockTimerTreshold){
+    CarState=EndBlock;
+    return;
+  }
+  CheckBlockTimer+=dt;
+
+}
+
+void _PauseBlock(){
+
+}
 
 
 // BELOW ARE ONLY MANUAL COMMAND FUNCTIONS
@@ -248,7 +266,8 @@ void ProcessManualCommand(char cmd, Stream& port){
     case 'S':
     case 'b':
     case 'B':
-      MoveBackward();
+      SetMotorRaw(Motor1, -manualSpeed);
+      SetMotorRaw(Motor2, -manualSpeed);
       port.print(F("Backward @ "));
       port.println(manualSpeed);
       break;
