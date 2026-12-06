@@ -181,18 +181,6 @@ void StopMotors(){
   digitalWrite(Motor2.Input2, LOW);
 }
 
-void ReadIRSensors(){
-  lastActiveCount=activeCount;
-  activeCount= 0;
-  for(int i=0; i<IRSensorNumber;i++){
-        IRSensorsValues[i] = digitalRead(IRSensorsPins[i]);
-    if(IRSensorsValues[i]>0){
-      activeCount+=1;
-    }
-  }
-
-} 
-
 void ApplyPID(float error, float dt) {
   integral += error * dt;
   float derivative = (error - prevError) / dt;
@@ -204,6 +192,18 @@ void ApplyPID(float error, float dt) {
   SetMotors(leftMotor, rightMotor);
   prevError = error;
 }
+
+void _ReadIRSensors(){
+  lastActiveCount=activeCount;
+  activeCount= 0;
+  for(int i=0; i<IRSensorNumber;i++){
+        IRSensorsValues[i] = digitalRead(IRSensorsPins[i]);
+    if(IRSensorsValues[i]>0){
+      activeCount+=1;
+    }
+  }
+
+} 
 
 void _FollowLinePID(float dt){
   float error = 0;
@@ -257,6 +257,7 @@ void _CheckBlock(){
     } else if (millis() - checkBlockStartMs > EndBlockTimerTreshold) {
       StopMotors();
       CarState = EndBlock;
+      checkStage = 0;
       return;
     }
   } else if (checkStage == 1) {
@@ -267,6 +268,7 @@ void _CheckBlock(){
       // No second bar found -> wasn't a pause sign, resume line following 
       // THIS MIGHT NEED CHANGING
       CarState = FollowLine;
+      checkStage = 0;
       return;
     }
   } else if (checkStage == 2) {
@@ -275,6 +277,7 @@ void _CheckBlock(){
       StopMotors();
       pauseBlockStartMs=millis();
       CarState = PauseBlock;
+      checkStage = 0;
       return;
     }
   }
@@ -283,6 +286,17 @@ void _CheckBlock(){
 void _PauseBlock(){
   if(millis() - pauseBlockStartMs >=PauseBlockCarStoppedMs){
     CarState=FollowLine;
+  }
+}
+
+void _ProcessCommand(){
+  while (Serial.available() > 0) {
+    char cmd = static_cast<char>(Serial.read());
+    ProcessManualCommand(cmd, Serial);
+  }
+  while (BT_SERIAL.available() > 0) {
+    char cmd = static_cast<char>(BT_SERIAL.read());
+    ProcessManualCommand(cmd, BT_SERIAL);
   }
 }
 
@@ -376,17 +390,6 @@ void ProcessManualCommand(char cmd, Stream& port){
       port.print(F("Unknown cmd: "));
       port.println(cmd);
       break;
-  }
-}
-
-void _ProcessCommand(){
-  while (Serial.available() > 0) {
-    char cmd = static_cast<char>(Serial.read());
-    ProcessManualCommand(cmd, Serial);
-  }
-  while (BT_SERIAL.available() > 0) {
-    char cmd = static_cast<char>(BT_SERIAL.read());
-    ProcessManualCommand(cmd, BT_SERIAL);
   }
 }
 
