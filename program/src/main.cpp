@@ -21,16 +21,27 @@ Motor Motor2 = {EnB, In3, In4};
 
 #define FORWARD 1
 #define BACKWARD -1
-
-
 #define forwardspeed 100 // only used in manual mode only accepts values -255 to 255
+#define pivotSpeed 120
+
+
+
 #define EndBlockTimerTreshold 300 // in ms 
+unsigned long checkBlockStartMs = 0;
 
-// likely to change
-int PauseThreshold = 0.5;
+unsigned long pauseBlockStartMs = 0;
+#define PauseBlockCarStoppedMs 5000 
+
+const float kp = 30.0f;
+const float ki = 0.0f;
+const float kd = 12.0f;
+
+float integral = 0.0f;
+float prevError = 0.0f;
+int baseSpeed = 150;
 
 
-// IFRARED SENSORS  likely to change 
+// IFRARED SENSORS Pins likely to change 
 #define IR1_PIN A2
 #define IR2S_PIN A3
 #define IR3_PIN A4
@@ -38,14 +49,15 @@ int PauseThreshold = 0.5;
 const int IRSensorNumber = 9;
 int IRSensorError[IRSensorNumber] = {-5,-4,-3,-2,0,2,3,4,5}; // the middle should be 0 but might have uses if it was 1
 
-int IRCurrentSensorsValues[IRSensorNumber]{0};
-int IRDifferenceSensorValues[IRSensorNumber]{0};
-int IRPastSensorValues[IRSensorNumber]{0};
+int IRSensorsValues[IRSensorNumber]{0};
 int IRSensorsPins[IRSensorNumber] = {IR1_PIN, IR1_PIN, IR3_PIN};
 
+// the number of sensor currently detecting the line
+int activeCount = 0;
+int lastActiveCount = 0;
+float lastValidError = 0;
 
-// used in checking which state is correct
-int CheckBlockTimer = 0;
+
 
 enum States {
   StartBlock,
@@ -62,14 +74,15 @@ States CarState=Manual;
 #define BT_SERIAL Serial1
 #define BT_BAUD 9600
 int manualSpeed = forwardspeed;
-int lastPidMicros = 0;
+unsigned long lastPidMicros = 0;
 
 void _ManualControl();
 void StopMotors();
 void ProcessManualCommand(char cmd, Stream& port);
 void PrintManualHelp(Stream& port);
-void ReadIRSensor();
-void _FollowLinePID();
+void ReadIRSensors();
+void _FollowLinePID(float dt);
+void _CheckBlock();
 void _PauseBlock();
 void _ProcessCommand();
 
@@ -96,7 +109,7 @@ void setup() {
 }
 
 void loop() {
-  ReadIRSensor();
+  ReadIRSensors();
 
   unsigned long nowMicros = micros();
   float dt = (nowMicros - lastPidMicros) / 1000000.0f;
@@ -107,24 +120,25 @@ void loop() {
 
   switch (CarState)
   {
-  case StartBlock:
-    break;
-  case FollowLine:
-    _FollowLinePID();
-    break;
-  case PauseBlock:
-   _PauseBlock();
-    break;
-  case EndBlock:
-    break;
-  case CheckBlock:
-    break;
-  case Manual:
-    _ProcessCommand();
-    break;
+    case StartBlock:
+      break;
+    case FollowLine:
+      _FollowLinePID(dt);
+      break;
+    case PauseBlock:
+      _PauseBlock();
+      break;
+    case EndBlock:
+      break;
+    case CheckBlock:
+      _CheckBlock();
+      break;
+    case Manual:
+      _ProcessCommand();
+      break;
   }
-
 }
+
 int ClampInt(int val, int lo, int hi) {
   if (val < lo) return lo;
   if (val > hi) return hi;
@@ -152,93 +166,117 @@ void SetMotors(int leftMotorSpeed, int rightMotorSpeed) {
   SetMotorRaw(Motor2, rightMotorSpeed);
 }
 
-  void StopMotors(){
-    digitalWrite(Motor1.Input1, LOW);
-    digitalWrite(Motor1.Input2, LOW);
+void StopMotors(){
+  digitalWrite(Motor1.Input1, LOW);
+  digitalWrite(Motor1.Input2, LOW);
 
-    digitalWrite(Motor2.Input1, LOW);
-    digitalWrite(Motor2.Input2, LOW);
-  }
+  digitalWrite(Motor2.Input1, LOW);
+  digitalWrite(Motor2.Input2, LOW);
+}
 
-
-void ReadIRSensor(){
+void ReadIRSensors(){
+  lastActiveCount=activeCount;
+  activeCount= 0;
   for(int i=0; i<IRSensorNumber;i++){
-    IRPastSensorValues[i]=IRCurrentSensorsValues[i];
-    IRCurrentSensorsValues[i] = digitalRead(IRSensorsPins[i]);
-    IRDifferenceSensorValues[i] = IRPastSensorValues[i]- IRCurrentSensorsValues[i];
+        IRSensorsValues[i] = digitalRead(IRSensorsPins[i]);
+    if(IRSensorsValues[i]>0){
+      activeCount+=1;
+    }
   }
 
 } 
 
-const float kp = 30.0f;
-const float ki = 0.0f;
-const float kd = 12.0f;
 
-float integral = 0.0f;
-float prevError = 0.0f;
-int baseSpeed = 150;
+int* PID(float dt){
+  
+} 
 
 void _FollowLinePID(float dt){
   float error = 0;
   for (int i=0; i<IRSensorNumber; i++){
-    error += IRSensorError[i]*IRCurrentSensorsValues[i];  
+    error += IRSensorError[i]*IRSensorsValues[i];  
+  }
+  if (activeCount > 0) {
+    error = error / activeCount;
+    // divedides the sum by the actively line detecting sensors so the error doesn't jump when more than one error is detecting
+    lastValidError = error;
+  } else {
+    // the car is either lost or at a sharp turn, let it turn to find the line back, it should know in which direction to turn from the last error
+    error = lastValidError;
   }
 
-  if (error < 0.5){
-    CheckBlockTimer = 0;
+   if (activeCount>6){
+    checkBlockStartMs = millis();
+    SetMotors(forwardspeed, forwardspeed);
     CarState = CheckBlock;
     return;
   }
-  
+
+
   integral += error * dt;
   float derivative = (error - prevError) / dt;
   int rightMotor = 0;
   int leftMotor = 0;
 
   float correction = (kp * error) + (ki * integral) + (kd * derivative);
-  // turn left
-  if (correction > 0){
-    rightMotor = baseSpeed + correction;
-    leftMotor = baseSpeed -correction;
-  } // turn left
-  else if (correction<0){
-   rightMotor = baseSpeed -correction;
-   leftMotor = baseSpeed +correction;
-  }
-  else{
-    rightMotor = baseSpeed;
-    leftMotor = baseSpeed;
-  }
   
-  SetMotors(leftMotor, rightMotor);
-  prevError = error;
+
+  rightMotor = baseSpeed + correction;
+  leftMotor  = baseSpeed - correction;
+
+  if (activeCount == 0) {
+    if (lastValidError > 0) {
+      SetMotors(-pivotSpeed, pivotSpeed);
+    } else {
+      SetMotors(pivotSpeed, -pivotSpeed);
+    }
+  } else{
+    SetMotors(leftMotor, rightMotor);
+    prevError = error;
+  }
 }
 
-void _CheckBlock(float dt){
-  int difference = 0;
-  for(int i=0; i<IRSensorNumber;i++){
-    difference += IRDifferenceSensorValues[i];
-  }
+void _StartBlock(float dt){
 
-  Serial.print("difference");
-  Serial.println(difference);
-  
-  if (difference > PauseThreshold){
-    CarState=PauseBlock;
-    return;
-  }
-  else if(CheckBlockTimer> EndBlockTimerTreshold){
-    CarState=EndBlock;
-    return;
-  }
-  CheckBlockTimer+=dt;
+}
 
+int checkStage = 0; // reset to 0 in _FollowLinePID() right before CarState = CheckBlock;
+void _CheckBlock(){
+  if (checkStage == 0) {
+    // Stage 0: On first bar (or solid End Block)
+    if (activeCount <= 3) {
+      checkStage = 1; // Entered the white gap
+    } else if (millis() - checkBlockStartMs > EndBlockTimerTreshold) {
+      StopMotors();
+      CarState = EndBlock;
+      return;
+    }
+  } else if (checkStage == 1) {
+    // Stage 1: Inside the white gap between the two pause bars
+    if (activeCount >= 6) {
+      checkStage = 2; // Hit the second pause bar
+    } else if (millis() - checkBlockStartMs > (EndBlockTimerTreshold * 2UL)) {
+      // No second bar found -> wasn't a pause sign, resume line following 
+      // THIS MIGHT NEED CHANGING
+      CarState = FollowLine;
+      return;
+    }
+  } else if (checkStage == 2) {
+    // Stage 2: Wait until sensors clear the second bar so FollowLine won't re-trigger
+    if (activeCount <= 4) {
+      StopMotors();
+      pauseBlockStartMs=millis();
+      CarState = PauseBlock;
+      return;
+    }
+  }
 }
 
 void _PauseBlock(){
-
+  if(millis() - pauseBlockStartMs >=PauseBlockCarStoppedMs){
+    CarState=FollowLine;
+  }
 }
-
 
 // BELOW ARE ONLY MANUAL COMMAND FUNCTIONS
 void PrintManualHelp(Stream& port){
