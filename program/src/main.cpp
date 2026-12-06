@@ -24,13 +24,20 @@ Motor Motor2 = {EnB, In3, In4};
 #define forwardspeed 100 // only used in manual mode only accepts values -255 to 255
 #define pivotSpeed 120
 
+int rightMotorSpeed = 0;
+int leftMotorSpeed = 0;
 
+// variables for start block
+const bool blockOnLeft = true;
+const float targetEdgeCount = 4.0f;
+unsigned long startBlockEnterMs = 0;
 
 #define EndBlockTimerTreshold 300 // in ms 
 unsigned long checkBlockStartMs = 0;
 
 unsigned long pauseBlockStartMs = 0;
 #define PauseBlockCarStoppedMs 5000 
+
 
 const float kp = 30.0f;
 const float ki = 0.0f;
@@ -186,43 +193,30 @@ void ReadIRSensors(){
 
 } 
 
+void ApplyPID(float error, float dt) {
+  integral += error * dt;
+  float derivative = (error - prevError) / dt;
+  float correction = (kp * error) + (ki * integral) + (kd * derivative);
 
-int* PID(float dt){
-  
-} 
+  int rightMotor = baseSpeed + correction;
+  int leftMotor  = baseSpeed - correction;
+
+  SetMotors(leftMotor, rightMotor);
+  prevError = error;
+}
 
 void _FollowLinePID(float dt){
   float error = 0;
   for (int i=0; i<IRSensorNumber; i++){
     error += IRSensorError[i]*IRSensorsValues[i];  
   }
-  if (activeCount > 0) {
-    error = error / activeCount;
-    // divedides the sum by the actively line detecting sensors so the error doesn't jump when more than one error is detecting
-    lastValidError = error;
-  } else {
-    // the car is either lost or at a sharp turn, let it turn to find the line back, it should know in which direction to turn from the last error
-    error = lastValidError;
-  }
-
+  
    if (activeCount>6){
     checkBlockStartMs = millis();
     SetMotors(forwardspeed, forwardspeed);
     CarState = CheckBlock;
     return;
   }
-
-
-  integral += error * dt;
-  float derivative = (error - prevError) / dt;
-  int rightMotor = 0;
-  int leftMotor = 0;
-
-  float correction = (kp * error) + (ki * integral) + (kd * derivative);
-  
-
-  rightMotor = baseSpeed + correction;
-  leftMotor  = baseSpeed - correction;
 
   if (activeCount == 0) {
     if (lastValidError > 0) {
@@ -231,13 +225,27 @@ void _FollowLinePID(float dt){
       SetMotors(pivotSpeed, -pivotSpeed);
     }
   } else{
-    SetMotors(leftMotor, rightMotor);
-    prevError = error;
+
+    ApplyPID(error, dt);
   }
 }
 
 void _StartBlock(float dt){
+  bool outerSensorsWhite = (IRSensorsValues[0] == 0 && IRSensorsValues[IRSensorNumber - 1] == 0);
+  if (millis() - startBlockEnterMs > 200 && activeCount >= 1 && activeCount <= 3 && outerSensorsWhite) {
+    integral = 0.0f;
+    prevError = 0.0f;
+    CarState = FollowLine;
+    return;
+  }
 
+  // 2. Compute edge-following error
+  // (Assumes positive error turns LEFT: rightMotor = baseSpeed + correction)
+  float error = targetEdgeCount - activeCount;
+  if (!blockOnLeft) {
+    error = -error;
+  }
+  ApplyPID(error, dt);
 }
 
 int checkStage = 0; // reset to 0 in _FollowLinePID() right before CarState = CheckBlock;
